@@ -177,10 +177,11 @@ private:
                 return;
         }
         if (needHeader) {
-            out << "mode;threads;generated;elapsed_sec;\n";
+            out << "mode;length;threads;generated;elapsed_sec;\n";
         }
 
         out << modeFlag << ';'
+            << length << ';'
             << numThreads << ';'
             << totalCombinations << ';'
             << std::fixed << std::setprecision(2) << elapsedSec << ';'
