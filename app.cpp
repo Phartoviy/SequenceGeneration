@@ -5,14 +5,31 @@
 #include <mutex>
 #include <atomic>
 #include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <chrono>
+#include <ctime>
+#include <sstream>
+#include <limits>
+#include <filesystem>
 
 class SequenceGenerator {
 private:
     std::string alphabet;
     int length;
     int numThreads;
+    int modeFlag = -1; // для логирования (если генерация по режиму)
+
     std::atomic<uint64_t> counter{0};
+    std::atomic<uint64_t> completed{0};
     std::mutex outputMutex;
+    std::mutex progressMutex;
+
+    static constexpr uint64_t kReportEvery = 10'000;
+    const std::string progressCsvPath = "generation_progress.csv";
+    const std::string statsCsvPath = "generation_stats.csv";
+
+    std::chrono::steady_clock::time_point startTime{};
 
     // Создание алфавита по режиму
     std::string createAlphabet(int mode) {
@@ -67,6 +84,88 @@ private:
         return result;
     }
 
+    // Безопасное целочисленное возведение в степень (с детектором переполнения)
+    static uint64_t ipow_u64(uint64_t base, int exp, bool& overflow) {
+        overflow = false;
+        __int128 acc = 1;
+        for (int i = 0; i < exp; ++i) {
+            acc *= static_cast<__int128>(base);
+            if (acc > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
+                overflow = true;
+                return 0;
+            }
+        }
+        return static_cast<uint64_t>(acc);
+    }
+
+    static std::string nowIso8601Local() {
+        std::time_t t = std::time(nullptr);
+        std::tm tm{};
+#if defined(_WIN32)
+        localtime_s(&tm, &t);
+#else
+        localtime_r(&t, &tm);
+#endif
+        std::ostringstream oss;
+        oss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
+        return oss.str();
+    }
+
+    // Прогресс пишется "в чистый файл": каждый отчёт полностью перезаписывает файл,
+    // так что внутри всегда ровно одна строка с актуальным прогрессом.
+    void writeProgressCsv(uint64_t done, uint64_t total) {
+        const double elapsedSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - startTime
+        ).count();
+        const double percent = (total > 0) ? (100.0 * static_cast<double>(done) / static_cast<double>(total)) : 0.0;
+
+        std::lock_guard<std::mutex> lock(progressMutex);
+
+        // Важно: ios::trunc затирает всё содержимое файла.
+        std::ofstream out(progressCsvPath, std::ios::trunc);
+        if (!out) {
+            // Если файл не создаётся/не открывается, почти всегда причина — рабочая папка без прав на запись
+            // или неожиданная текущая директория (например, IDE запускает из другой папки).
+            std::error_code ec;
+            auto cwd = std::filesystem::current_path(ec);
+            std::cerr << "Не удалось открыть '" << progressCsvPath << "' для записи (progress).";
+            if (!ec) std::cerr << " Текущая папка: " << cwd;
+            std::cerr << "\n";
+            return;
+        }
+
+        // Одна строка CSV (без заголовка), всегда актуальное состояние.
+        out << nowIso8601Local() << ';'
+            << done << ';'
+            << total << ';'
+            << std::fixed << std::setprecision(2) << percent << ';'
+            << "\n";
+    }
+
+    void appendStatsCsv(uint64_t totalCombinations, double elapsedSec) {
+        bool needHeader = false;
+        {
+            std::ifstream in(statsCsvPath, std::ios::binary);
+            needHeader = !in.good() || in.peek() == std::ifstream::traits_type::eof();
+        }
+
+        std::ofstream out(statsCsvPath, std::ios::app);
+        if (!out) {
+            std::cerr << "Не удалось открыть " << statsCsvPath << " для записи\n";
+            return;
+        }
+        if (needHeader) {
+            out << "mode;generated;elapsed_sec;\n";
+        }
+
+        // Требуемый формат:
+        // Режим работы; количество сгенерированных комбинаций; время выполнения(в секундах с точностью до 2 знаков после запятой);
+        out << modeFlag << ';'
+            << totalCombinations << ';'
+            << std::fixed << std::setprecision(2) << elapsedSec << ';'
+            << "\n";
+    }
+
     // Рабочая функция потока
     void workerThread(uint64_t totalCombinations) {
         while (true) {
@@ -78,8 +177,13 @@ private:
 
             // Вывод с блокировкой
             {
-                std::lock_guard<std::mutex> lock(outputMutex);
-                std::cout << sequence << std::endl;
+                //std::lock_guard<std::mutex> lock(outputMutex);
+                //std::cout << sequence << std::endl;
+            }
+
+            const uint64_t done = completed.fetch_add(1) + 1;
+            if (done % kReportEvery == 0 || done == totalCombinations) {
+                writeProgressCsv(done, totalCombinations);
             }
         }
     }
@@ -89,7 +193,7 @@ public:
         : alphabet(alph), length(len), numThreads(threads) {}
 
     SequenceGenerator(int mode, int len, int threads)
-        : alphabet(createAlphabet(mode)), length(len), numThreads(threads) {}
+        : alphabet(createAlphabet(mode)), length(len), numThreads(threads), modeFlag(mode) {}
 
     void generate() {
         if (alphabet.empty()) {
@@ -97,7 +201,14 @@ public:
                 return;
         }
 
-        uint64_t totalCombinations = std::pow(alphabet.length(), length);
+        bool overflow = false;
+        uint64_t totalCombinations = ipow_u64(static_cast<uint64_t>(alphabet.length()), length, overflow);
+        if (overflow) {
+            std::cerr << "Предупреждение: количество комбинаций не помещается в uint64_t (переполнение).\n";
+            std::cerr << "Прогресс и итоговая статистика будут некорректны для очень больших значений.\n";
+            // fallback на double (приблизительно)
+            totalCombinations = static_cast<uint64_t>(std::pow(static_cast<double>(alphabet.length()), length));
+        }
 
         std::cout << "Алфавит (" << alphabet.length() << " символов): "
                   << alphabet << std::endl;
@@ -105,6 +216,21 @@ public:
             std::cout << "Потоков: " << numThreads << std::endl;
                          std::cout << "Всего комбинаций: " << totalCombinations << std::endl;
                          std::cout << "---\n";
+
+        // Покажем, где именно программа будет создавать CSV-файлы (важно при запуске из IDE/планировщика).
+        {
+            std::error_code ec;
+            auto cwd = std::filesystem::current_path(ec);
+            if (!ec) {
+                std::cout << "Рабочая папка: " << cwd << std::endl;
+            }
+            std::cout << "Файл прогресса: " << progressCsvPath << std::endl;
+            std::cout << "Файл статистики: " << statsCsvPath << std::endl;
+            std::cout << "---\n";
+        }
+
+        startTime = std::chrono::steady_clock::now();
+        writeProgressCsv(0, totalCombinations);
 
         std::vector<std::thread> threads;
 
@@ -115,6 +241,11 @@ public:
         for (auto& t : threads) {
             t.join();
         }
+
+        const double elapsedSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - startTime
+        ).count();
+        appendStatsCsv(totalCombinations, elapsedSec);
     }
 
     static void printModes() {
